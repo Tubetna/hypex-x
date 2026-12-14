@@ -750,21 +750,61 @@ unzip_to() {   # unzip_to <zip> <thư mục>
     if command -v unzip &>/dev/null; then unzip -oq "$1" -d "$2"
     else python3 -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$1" "$2"; fi
 }
+# ── Cập nhật script (hyx, hx-ddos) nhưng KHÔNG đè bản vá tay ──
+# Mỗi lần hyx tự thay một file, md5 bản đó được ghi vào $HYX_STATE. Lần sau: file trên máy khác md5 đã ghi
+# (= có người sửa tay) → GIỮ NGUYÊN, bản mới để cạnh <file>.upstream. File liệt kê trong /etc/hyx/keep (mỗi dòng
+# một đường dẫn) cũng luôn được giữ. Ép thay: `hyx scripts force` (HYX_FORCE_SCRIPTS=1).
+HYX_STATE=/var/lib/hyx/managed.md5
+hyx_md5() { md5sum < "$1" 2>/dev/null | cut -d' ' -f1; }
+hyx_record() {   # hyx_record <đường dẫn> <md5>
+    mkdir -p "$(dirname "$HYX_STATE")"; touch "$HYX_STATE"
+    awk -v p="$1" '$2!=p' "$HYX_STATE" > "${HYX_STATE}.tmp" 2>/dev/null; echo "$2 $1" >> "${HYX_STATE}.tmp"
+    mv -f "${HYX_STATE}.tmp" "$HYX_STATE"
+}
+# safe_replace <đích> <file mới đã kiểm cú pháp> <tên hiển thị> → 0 đã thay/đã giống · 3 giữ bản sửa tay
+safe_replace() {
+    local dst="$1" new="$2" name="$3" cur rec nm
+    nm=$(hyx_md5 "$new"); cur=$( [ -f "$dst" ] && hyx_md5 "$dst" )
+    rec=$( [ -f "$HYX_STATE" ] && awk -v p="$dst" '$2==p{print $1}' "$HYX_STATE" | tail -1 )
+    if [ "$cur" = "$nm" ]; then hyx_record "$dst" "$nm"; rm -f "$new" "${dst}.upstream"; return 0; fi
+    if [ "${HYX_FORCE_SCRIPTS:-0}" != 1 ]; then
+        if grep -qxF "$dst" /etc/hyx/keep 2>/dev/null || { [ -n "$cur" ] && [ "$cur" != "$rec" ]; }; then
+            install -m 644 "$new" "${dst}.upstream"; rm -f "$new"
+            echo -e "  ${yellow}!${plain} ${name}: giữ bản sửa tay trên máy (bản mới ở ${dst}.upstream · ép thay: hyx scripts force)"
+            return 3
+        fi
+    fi
+    [ -f "$dst" ] && cp -pf "$dst" "${dst}.bak_hyx"
+    install -m 755 "$new" "$dst"; rm -f "$new" "${dst}.upstream"; hyx_record "$dst" "$nm"
+    echo -e "  ${green}✓${plain} ${name}: bản mới nhất"
+    return 0
+}
 update_hyx_script() {
     if curl -fsL --connect-timeout 15 -o /usr/local/bin/hyx.new "${SCRIPT_URL}/v2bx.sh" \
        && bash -n /usr/local/bin/hyx.new 2>/dev/null; then
-        mv -f /usr/local/bin/hyx.new /usr/local/bin/hyx; chmod +x /usr/local/bin/hyx
+        safe_replace /usr/local/bin/hyx /usr/local/bin/hyx.new "lệnh hyx"
         ln -sf /usr/local/bin/hyx /usr/local/bin/v2bx; ln -sf /usr/local/bin/hyx /usr/local/bin/hypex-x
-        echo -e "  ${green}✓${plain} lệnh hyx: bản mới nhất"
-    else
-        rm -f /usr/local/bin/hyx.new
     fi
+    rm -f /usr/local/bin/hyx.new
     # hx-ddos (nếu máy có) cũng kéo bản mới — chỉ thay file, luật đang chạy giữ nguyên
     if [ -x /usr/local/sbin/hx-ddos ] && curl -fsL --connect-timeout 15 -o /usr/local/sbin/hx-ddos.new "${SCRIPT_URL}/hx-ddos.sh" \
        && bash -n /usr/local/sbin/hx-ddos.new 2>/dev/null; then
-        install -m 755 /usr/local/sbin/hx-ddos.new /usr/local/sbin/hx-ddos
+        safe_replace /usr/local/sbin/hx-ddos /usr/local/sbin/hx-ddos.new "hx-ddos"
     fi
     rm -f /usr/local/sbin/hx-ddos.new
+    return 0
+}
+scripts_status() {
+    local f cur rec
+    for f in /usr/local/bin/hyx /usr/local/sbin/hx-ddos; do
+        [ -f "$f" ] || continue
+        cur=$(hyx_md5 "$f"); rec=$( [ -f "$HYX_STATE" ] && awk -v p="$f" '$2==p{print $1}' "$HYX_STATE" | tail -1 )
+        if grep -qxF "$f" /etc/hyx/keep 2>/dev/null; then echo "  $f: GIỮ CỐ ĐỊNH (/etc/hyx/keep)"
+        elif [ -z "$rec" ]; then echo "  $f: chưa có mốc (lần cập nhật tới: giống bản mới thì ghi mốc, khác thì giữ)"
+        elif [ "$cur" = "$rec" ]; then echo "  $f: đúng bản hyx đã cài → tự cập nhật bình thường"
+        else echo "  $f: ĐÃ SỬA TAY → tự cập nhật sẽ giữ nguyên"; fi
+        [ -f "${f}.upstream" ] && echo "     có bản mới chờ: ${f}.upstream"
+    done
 }
 
 # do_update <ask|yes|auto|force> → 0 xong · 1 lỗi (đã tự lùi) · 2 huỷ
@@ -956,9 +996,10 @@ my_ssh_ip() {   # IP máy đang SSH vào (để không tự khoá mình)
     [ -z "$ip" ] && ip=$(who -m 2>/dev/null | grep -oE '\(([0-9]{1,3}\.){3}[0-9]{1,3}\)' | tr -d '()')
     [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && echo "$ip"
 }
-ddos_get_script() {   # luôn lấy bản mới nhất (bản cũ không nhận nhiều cổng)
+ddos_get_script() {   # lấy bản mới nhất (bản cũ không nhận nhiều cổng) — trừ khi máy đang giữ bản sửa tay
     if curl -fsL --connect-timeout 15 -o "${HXD}.new" "${SCRIPT_URL}/hx-ddos.sh" && bash -n "${HXD}.new" 2>/dev/null; then
-        install -m 755 "${HXD}.new" "$HXD"
+        if [ -f "$HXD" ]; then safe_replace "$HXD" "${HXD}.new" "hx-ddos" >/dev/null
+        else install -m 755 "${HXD}.new" "$HXD"; hyx_record "$HXD" "$(hyx_md5 "$HXD")"; fi
     fi
     rm -f "${HXD}.new"
     [ -x "$HXD" ]
@@ -1243,6 +1284,8 @@ health_check() {
     else hc info "Canh gác khẩn cấp" "tắt (menu 25 → 6)"; fi
     if autoupdate_is_on; then hc ok "Tự cập nhật" "bật · lần tới $(autoupdate_next)"
     else hc info "Tự cập nhật" "tắt (menu 27)"; fi
+    local kept; kept=$(scripts_status 2>/dev/null | grep -E 'SỬA TAY|GIỮ CỐ ĐỊNH' | awk '{print $1}' | tr -d ':' | tr '\n' ' ')
+    [ -n "$kept" ] && hc info "Script giữ bản tay" "${kept}(hyx scripts)"
     echo ""
     printf '  %b%d ổn%b  ·  %b%d cảnh báo%b  ·  %b%d lỗi%b\n' "$green" "$HC_OK" "$plain" "$yellow" "$HC_WARN" "$plain" "$red" "$HC_BAD" "$plain"
     [ "$HC_BAD" -gt 0 ] && return 2; [ "$HC_WARN" -gt 0 ] && return 1; return 0
@@ -2041,6 +2084,7 @@ case "${1:-}" in
     autoupdate) case "${2:-status}" in on) autoupdate_on ;; off) autoupdate_off ;; *) autoupdate_status ;; esac; exit $? ;;
     check|health) health_check; exit $? ;;
     ipv6) case "${2:-status}" in off) ipv6_off ;; on) ipv6_on ;; *) ipv6_status ;; esac; exit $? ;;
-    help|-h|--help) echo "hyx            mở menu"; echo "hyx update     nâng V2bX (tự lùi nếu hỏng)  ·  hyx update --force"; echo "hyx autoupdate on|off|status   tự cập nhật 03:30 VN"; echo "hyx check      kiểm tra sức khoẻ node"; echo "hyx ipv6 off|on|status         tắt IPv6 khi IPv6 tới panel treo"; exit 0 ;;
+    scripts) case "${2:-status}" in force) HYX_FORCE_SCRIPTS=1 update_hyx_script ;; update) update_hyx_script ;; *) scripts_status ;; esac; exit $? ;;
+    help|-h|--help) echo "hyx            mở menu"; echo "hyx update     nâng V2bX (tự lùi nếu hỏng)  ·  hyx update --force"; echo "hyx autoupdate on|off|status   tự cập nhật 03:30 VN"; echo "hyx check      kiểm tra sức khoẻ node"; echo "hyx ipv6 off|on|status         tắt IPv6 khi IPv6 tới panel treo"; echo "hyx scripts [update|force]     xem/cập nhật hyx + hx-ddos (giữ bản sửa tay; force = ép thay)"; exit 0 ;;
 esac
 show_menu
