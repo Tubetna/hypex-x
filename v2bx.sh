@@ -1930,10 +1930,49 @@ gen_le_ssl() {
     echo -e "  Key  : ${white}${CONF_DIR}/private.key${plain}"
     echo -e "${green}  Tự động gia hạn đã bật sẵn (cron của acme.sh).${plain}"
     echo -e "${yellow}  Nhớ tắt allowInsecure của node này trên Panel.${plain}"
+    point_certconfig "$domain"
 
     read -p "Khởi động lại V2bX để dùng cert mới ngay? (y/n): " yn
     [[ "$yn" =~ ^[yY] ]] && svc restart
     press_any_key
+}
+
+# Trỏ CertConfig của node TLS (bỏ qua Reality/CertMode none) sang cert LE vừa cài.
+# Chỉ đổi node có CertDomain trống hoặc trùng tên miền; node tên miền khác để nguyên.
+point_certconfig() {
+    local domain="$1" crt="${CONF_DIR}/cert.crt" key="${CONF_DIR}/private.key"
+    [ -f "$CONFIG" ] || return 0
+    if ! command -v python3 &>/dev/null; then
+        echo -e "${yellow}  Không có python3: tự sửa CertConfig trong ${CONFIG} → CertFile ${crt}, KeyFile ${key}${plain}"
+        return 0
+    fi
+    cp -a "$CONFIG" "${CONFIG}.bak_le_$(date +%Y%m%d%H%M%S)"
+    python3 - "$CONFIG" "$crt" "$key" "$domain" << 'EOF'
+import json, sys
+p, crt, key, dom = sys.argv[1:5]
+o = json.load(open(p))
+ch, sk = [], []
+for n in o.get("Nodes", []):
+    c = n.get("CertConfig")
+    if not isinstance(c, dict) or c.get("CertMode", "none") in ("none", ""):
+        continue
+    if c.get("CertDomain", "") not in ("", dom):
+        sk.append("%s (%s)" % (n.get("NodeID"), c.get("CertDomain")))
+        continue
+    if c.get("CertMode") == "file" and c.get("CertFile") == crt and c.get("KeyFile") == key:
+        continue
+    old = c.get("CertFile") or c.get("CertMode")
+    c.update({"CertMode": "file", "CertFile": crt, "KeyFile": key, "CertDomain": dom})
+    ch.append("%s (cu: %s)" % (n.get("NodeID"), old))
+if ch:
+    s = json.dumps(o, indent=2, ensure_ascii=False)
+    open(p, "w").write(s + "\n")
+    print("  CertConfig -> cert LE: node " + ", ".join(ch))
+else:
+    print("  CertConfig: khong node nao can doi")
+if sk:
+    print("  Bo qua (ten mien khac): node " + ", ".join(sk))
+EOF
 }
 
 gen_ssl() {
