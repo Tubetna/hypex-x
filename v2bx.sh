@@ -1792,7 +1792,7 @@ explain_cert_domain() {
     case "$1" in
         0)  echo -e "${green}  ✓ ${2} trỏ thẳng về máy này (${MY_PUBLIC_IP}).${plain}" ;;
         10) echo -e "${red}  ✗ ${2} đang bật PROXY Cloudflare (đám mây cam), trỏ tới ${DOMAIN_POINTS_TO}.${plain}"
-            echo -e "${yellow}    Xác thực qua cổng 80 chắc chắn thất bại. Và quan trọng hơn: nếu node đứng${plain}"
+            echo -e "${yellow}    Vẫn cấp được (có token: qua DNS · không token: cổng 80 xuyên proxy). Lưu ý: nếu node đứng${plain}"
             echo -e "${yellow}    sau CloudFront thì tên cần cấp là tên ORIGIN trỏ thẳng IP máy (DNS-only),${plain}"
             echo -e "${yellow}    KHÔNG phải tên trong Host header WebSocket. Kiểm lại tên trước khi tiếp.${plain}" ;;
         20) echo -e "${red}  ✗ ${2} trỏ về ${DOMAIN_POINTS_TO}, còn máy này là ${MY_PUBLIC_IP:-?}.${plain}"
@@ -1812,7 +1812,7 @@ gen_le_ssl() {
 
     echo -e "${yellow}Nếu tên miền nằm trên Cloudflare (nhất là khi đang bật proxy),${plain}"
     echo -e "${yellow}dán API Token có quyền Zone:DNS:Edit để xác thực qua DNS.${plain}"
-    echo -e "${yellow}Bỏ trống thì xác thực qua cổng 80 — tên miền phải trỏ thẳng về IP máy này.${plain}"
+    echo -e "${yellow}Bỏ trống thì xác thực qua cổng 80 (trỏ thẳng IP máy này, hoặc qua proxy Cloudflare).${plain}"
     if has_saved_cf_token; then
         echo -e "${green}(acme.sh đã lưu token Cloudflare từ lần trước — Enter để dùng lại)${plain}"
     fi
@@ -1826,13 +1826,24 @@ gen_le_ssl() {
     echo -e "${cyan}Kiểm tra ${domain}...${plain}"
     check_cert_domain "$domain"; local rc=$?
     explain_cert_domain "$rc" "$domain"
+    local via_cf_proxy=false
     if [ "$rc" -ne 0 ]; then
-        if [ "$rc" -eq 30 ] || { [ -z "$cf_token" ] && ! has_saved_cf_token; }; then
-            echo -e "${red}Không cấp được với tên này. Sửa DNS hoặc dùng API Token rồi chạy lại.${plain}"
+        if [ "$rc" -eq 30 ]; then
+            echo -e "${red}Không cấp được với tên này. Sửa DNS rồi chạy lại.${plain}"
             press_any_key; return
         fi
-        read -p "Vẫn cấp cert cho tên này qua DNS Cloudflare? [y/N]: " ok
-        [[ "$ok" =~ ^[yY] ]] || { press_any_key; return; }
+        if [ -n "$cf_token" ] || has_saved_cf_token; then
+            read -p "Vẫn cấp cert cho tên này qua DNS Cloudflare? [y/N]: " ok
+            [[ "$ok" =~ ^[yY] ]] || { press_any_key; return; }
+        elif [ "$rc" -eq 10 ]; then
+            # Không token mà tên đang bật proxy: thử cổng 80 XUYÊN proxy. Cloudflare chuyển
+            # http://tên/.well-known/acme-challenge/ về cổng 80 máy gốc -> không phải tắt đám mây cam.
+            echo -e "${yellow}Thử xác thực cổng 80 xuyên proxy Cloudflare (không cần tắt đám mây cam).${plain}"
+            via_cf_proxy=true
+        else
+            echo -e "${red}Tên này trỏ về máy khác nên cổng 80 không xác thực được. Sửa DNS hoặc dán API Token.${plain}"
+            press_any_key; return
+        fi
     fi
 
     if [ ! -f "$acme" ]; then
@@ -1849,7 +1860,7 @@ gen_le_ssl() {
         [ -z "$cf_token" ] && echo -e "${yellow}Dùng lại token Cloudflare đã lưu trong acme.sh.${plain}"
         echo -e "${yellow}Đang xin chứng chỉ cho ${domain} (xác thực qua DNS Cloudflare)...${plain}"
         CF_Token="$cf_token" "$acme" --issue --dns dns_cf -d "$domain" \
-            --keylength ec-256 && issued=true
+            --keylength ec-384 && issued=true
     else
         local stopped=false
         if ss -lnt 2>/dev/null | grep -q ':80 '; then
@@ -1869,7 +1880,15 @@ gen_le_ssl() {
             press_any_key; return
         fi
         echo -e "${yellow}Đang xin chứng chỉ cho ${domain} (xác thực qua cổng 80)...${plain}"
-        "$acme" --issue --standalone -d "$domain" --keylength ec-256 && issued=true
+        # V2bX giữ cổng 80 thì lưu pre/post-hook vào cấu hình gia hạn của acme.sh:
+        # 60 ngày sau cron tự gia hạn cũng tạm dừng V2bX vài giây, không thì gia hạn hỏng âm thầm.
+        local hooks=()
+        if [ "$stopped" = true ]; then
+            local hk_stop="systemctl stop ${SERVICE}" hk_start="systemctl start ${SERVICE}"
+            [ "$INIT_SYSTEM" = "openrc" ] && { hk_stop="rc-service ${SERVICE} stop"; hk_start="rc-service ${SERVICE} start"; }
+            hooks=(--pre-hook "$hk_stop 2>/dev/null || true" --post-hook "$hk_start 2>/dev/null || true")
+        fi
+        "$acme" --issue --standalone -d "$domain" --keylength ec-384 ${hooks[@]+"${hooks[@]}"} && issued=true
         [ "$stopped" = true ] && svc start &>/dev/null
     fi
 
@@ -1884,6 +1903,10 @@ gen_le_ssl() {
         echo -e "${red}Xin chứng chỉ thất bại cho ${domain}.${plain}"
         echo -e "${yellow}  • Qua DNS Cloudflare: API Token phải có quyền Zone:DNS:Edit.${plain}"
         echo -e "${yellow}  • Qua cổng 80: tên miền phải trỏ đúng IP máy này và cổng 80 phải mở.${plain}"
+        if [ "$via_cf_proxy" = true ]; then
+            echo -e "${yellow}  • Đang qua proxy Cloudflare: tắt \"Always Use HTTPS\"/luật ép HTTPS cho tên này,${plain}"
+            echo -e "${yellow}    hoặc dán API Token (Zone:DNS:Edit) — cách này không đụng proxy lẫn cổng 80.${plain}"
+        fi
         press_any_key; return
     fi
 

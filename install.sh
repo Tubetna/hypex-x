@@ -123,7 +123,7 @@ explain_cert_domain() {
     case "$1" in
         0)  ok "${2} trỏ thẳng về máy này (${MY_PUBLIC_IP})" ;;
         10) bad "${2} đang bật PROXY Cloudflare (đám mây cam) → ${DOMAIN_POINTS_TO}"
-            warn "Cổng 80 sẽ thất bại. Node sau CloudFront thì tên cần cấp là tên ORIGIN trỏ thẳng IP máy (DNS-only), KHÔNG phải Host header WS." ;;
+            warn "Không token thì thử cổng 80 xuyên proxy (hỏng nếu Cloudflare ép HTTPS). Node sau CloudFront thì tên cần cấp là tên ORIGIN trỏ thẳng IP máy (DNS-only), KHÔNG phải Host header WS." ;;
         20) bad "${2} trỏ về ${DOMAIN_POINTS_TO}, máy này là ${MY_PUBLIC_IP:-?}"
             warn "Cert vẫn cấp được qua DNS Cloudflare, nhưng khách/CDN sẽ nối tới IP kia. Thường là chưa đổi DNS sang máy mới." ;;
         30) bad "Không phân giải được ${2} — bản ghi DNS chưa có hoặc gõ sai" ;;
@@ -154,7 +154,7 @@ issue_le_cert() {
         [ -z "$cf_token" ] && ok "Dùng lại token Cloudflare đã lưu trong acme.sh"
         echo -e "  ${dim}Xin cert cho ${domain} qua DNS Cloudflare...${plain}"
         CF_Token="$cf_token" "$acme" --issue --dns dns_cf -d "$domain" \
-            --keylength ec-256 && issued=true
+            --keylength ec-384 && issued=true
     else
         # HTTP-01: cần cổng 80 rảnh nên tạm dừng V2bX nếu nó đang giữ cổng
         local stopped=false
@@ -174,7 +174,11 @@ issue_le_cert() {
             return 1
         fi
         echo -e "  ${dim}Xin cert cho ${domain} qua cổng 80...${plain}"
-        "$acme" --issue --standalone -d "$domain" --keylength ec-256 && issued=true
+        # V2bX giữ cổng 80 thì lưu pre/post-hook cho lần gia hạn tự động (60 ngày sau)
+        local hooks=()
+        [ "$stopped" = true ] && hooks=(--pre-hook "$(svc_cmd stop) 2>/dev/null || true" \
+                                        --post-hook "$(svc_cmd start) 2>/dev/null || true")
+        "$acme" --issue --standalone -d "$domain" --keylength ec-384 ${hooks[@]+"${hooks[@]}"} && issued=true
         [ "$stopped" = true ] && eval "$(svc_cmd start)" &>/dev/null
     fi
 
@@ -457,7 +461,8 @@ case "$SSL_MODE" in
                 read -p "  Vẫn cấp cert cho tên này qua DNS Cloudflare? [y/N]: " _ok
                 [[ "$_ok" =~ ^[yY] ]] && break
             elif [ "$_rc" -eq 10 ]; then
-                warn "Tên này chỉ cấp được qua DNS Cloudflare — cần API Token."
+                warn "Không có token: thử cổng 80 xuyên proxy Cloudflare (không cần tắt đám mây cam)."
+                break
             fi
             [ "$_try" -eq 3 ] && die "Tên miền không hợp lệ cho máy này, dừng để anh kiểm lại DNS."
             read -p "  Nhập lại tên miền [Enter = giữ ${SSL_DOMAIN}]: " _d
