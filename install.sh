@@ -821,8 +821,10 @@ ok "$(${BIN} version 2>/dev/null | tail -1 | sed 's/ (.*//')"
 # 4. Ghi file cấu hình
 # ==========================================
 step "Ghi cấu hình & dịch vụ"
+OLD_CONF_BAK=""
 if [ -f "${CONF_DIR}/config.json" ]; then
-    cp -f "${CONF_DIR}/config.json" "${CONF_DIR}/config.json.bak.$(date +%Y%m%d%H%M%S)"
+    OLD_CONF_BAK="${CONF_DIR}/config.json.bak.$(date +%Y%m%d%H%M%S)"
+    cp -f "${CONF_DIR}/config.json" "${OLD_CONF_BAK}"
     ok "Đã sao lưu config.json cũ"
 fi
 cat > "${CONF_DIR}/config.json" << EOF
@@ -870,6 +872,55 @@ ${NODES_JSON_ARRAY}
 EOF
 chmod 600 "${CONF_DIR}/config.json"
 ok "config.json (${NUM_NODES} node)"
+
+# 15/12/2026: cài lại ghi đè config.json từ mẫu -> mất CertConfig thêm tay
+# (node 11 thegioi4g mất cert cổng 443 từ 14/12 18:35). Lấy lại CertConfig của node
+# cùng NodeID trong bản cũ nếu node mới chưa có CertConfig và file cert còn trên máy.
+if [ -n "${OLD_CONF_BAK}" ] && [ -f "${OLD_CONF_BAK}" ]; then
+    if command -v python3 &>/dev/null; then
+        python3 - "${CONF_DIR}/config.json" "${OLD_CONF_BAK}" << 'PYEOF' || warn "Không giữ lại được CertConfig cũ — xem ${OLD_CONF_BAK}"
+import json, os, sys
+new_p, old_p = sys.argv[1:3]
+def nodes(o):
+    # V2bX nhan 2 kieu: long (ApiConfig/Options) va phang (example/config.json)
+    for n in o.get("Nodes", []) or []:
+        if not isinstance(n, dict):
+            continue
+        api = n["ApiConfig"] if isinstance(n.get("ApiConfig"), dict) else n
+        opt = n["Options"] if isinstance(n.get("Options"), dict) else n
+        yield api.get("NodeID"), opt
+try:
+    old = json.load(open(old_p))
+except Exception as e:
+    print("  Bo qua giu CertConfig: khong doc duoc ban cu (%s)" % e)
+    sys.exit(0)
+new = json.load(open(new_p))
+olds = {}
+for nid, opt in nodes(old):
+    c = opt.get("CertConfig")
+    if nid is None or not isinstance(c, dict) or c.get("CertMode", "none") in ("none", ""):
+        continue
+    olds[str(nid)] = c
+kept, miss = [], []
+for nid, opt in nodes(new):
+    c = olds.get(str(nid))
+    if c is None or isinstance(opt.get("CertConfig"), dict):
+        continue
+    if c.get("CertMode") == "file" and not (os.path.isfile(c.get("CertFile", "")) and os.path.isfile(c.get("KeyFile", ""))):
+        miss.append("%s (%s)" % (nid, c.get("CertFile")))
+        continue
+    opt["CertConfig"] = c
+    kept.append("%s (%s)" % (nid, c.get("CertFile") or c.get("CertMode")))
+if kept:
+    open(new_p, "w").write(json.dumps(new, indent=2, ensure_ascii=False) + "\n")
+    print("  Giu CertConfig cu: node " + ", ".join(kept))
+if miss:
+    print("  Khong giu CertConfig (thieu file cert): node " + ", ".join(miss))
+PYEOF
+    else
+        grep -q '"CertConfig"' "${OLD_CONF_BAK}" && warn "Không có python3: config.json cũ có CertConfig, tự chép lại từ ${OLD_CONF_BAK}"
+    fi
+fi
 
 # ==========================================
 # 4b. Ép MSS 1400 + dò MTU (chống app treo do đường rớt gói 1500 byte)
