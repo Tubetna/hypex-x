@@ -130,6 +130,45 @@ explain_cert_domain() {
     esac
 }
 
+# 15/12/2026: cài một dòng (NODE_ID đặt sẵn) trước đây mặc định AUTO_SSL=y -> cert tự ký
+# -> node 443 hỏng (xray 26.x / CloudFront từ chối). Hỏi panel tên miền TLS của node
+# (cùng API V2bX dùng) để tự cấp Let's Encrypt.
+# Đặt PANEL_TLS = tls | notls, PANEL_SNI = server_name (có thể rỗng). Trả 1 nếu không hỏi được.
+PANEL_TLS=""
+PANEL_SNI=""
+panel_tls_domain() {
+    local t body out
+    t=$(echo "${NODE_TYPE:-}" | tr 'A-Z' 'a-z')
+    case "$t" in
+        v2ray) t=vmess ;; hy2) t=hysteria2 ;; ss) t=shadowsocks ;; hysteria1|hy) t=hysteria ;;
+    esac
+    [ -n "${NODE_ID:-}" ] && [ -n "$t" ] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    body=$(curl -fsS -G --max-time 15 "${API_HOST}/api/v1/server/UniProxy/config" \
+        --data-urlencode "node_type=${t}" --data-urlencode "node_id=${NODE_ID}" \
+        --data-urlencode "token=${API_KEY}" 2>/dev/null) || return 1
+    out=$(printf '%s' "$body" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(d, dict):
+    sys.exit(1)
+t = sys.argv[1]
+ts = d.get("tls_settings") or d.get("tlsSettings") or {}
+sn = (ts.get("server_name") if isinstance(ts, dict) else "") or d.get("server_name") or ""
+# vmess/vless: tls 0 = không TLS, 2 = Reality (không cần cert); các loại còn lại luôn TLS
+if t == "shadowsocks" or (t in ("vmess", "vless") and str(d.get("tls")) != "1"):
+    print("notls -")
+else:
+    print("tls " + (str(sn).strip() or "-"))
+' "$t") || return 1
+    read -r PANEL_TLS PANEL_SNI <<< "$out"
+    [ "$PANEL_SNI" = "-" ] && PANEL_SNI=""
+    [ -n "$PANEL_TLS" ]
+}
+
 issue_le_cert() {
     local domain="$1" cf_token="$2"
     [ -z "$domain" ] && { echo -e "${red}Chưa nhập tên miền.${plain}"; return 1; }
@@ -384,6 +423,8 @@ API_KEY="${API_KEY:-${HXapiKey:-}}"
 if [ -n "${NODE_ID}" ]; then
     NUM_NODES=1
     NODE_TYPE="${NODE_TYPE:-V2ray}"
+    # Người cài tự đặt AUTO_SSL thì làm đúng như vậy, không hỏi panel tên miền TLS
+    AUTO_SSL_SET="${AUTO_SSL:+1}"
     AUTO_SSL="${AUTO_SSL:-y}"
 fi
 
@@ -406,6 +447,31 @@ step "Chứng chỉ SSL"
 # Cho phép cài không cần hỏi: đặt sẵn HXdomain (và HXcfToken nếu xác thực qua DNS)
 SSL_DOMAIN="${SSL_DOMAIN:-${HXdomain:-}}"
 CF_TOKEN="${CF_TOKEN:-${HXcfToken:-}}"
+
+# Cài một dòng chưa đặt HXdomain/AUTO_SSL: lấy tên miền TLS từ panel. Hợp lệ thì đi
+# tiếp nhánh HXdomain bên dưới (kiểm lại + dừng nếu cấp hỏng, không rơi về tự ký).
+if [ -z "$SSL_DOMAIN" ] && [ -n "${NODE_ID}" ] && [ -z "${AUTO_SSL_SET:-}" ]; then
+    ensure_pkg curl &>/dev/null
+    if panel_tls_domain; then
+        if [ "$PANEL_TLS" = notls ]; then
+            ok "Panel: node #${NODE_ID} không dùng TLS (hoặc dùng Reality) — không cần cert"
+            AUTO_SSL=n
+        elif [ -n "$PANEL_SNI" ]; then
+            check_cert_domain "$PANEL_SNI"; _rc=$?
+            explain_cert_domain "$_rc" "$PANEL_SNI"
+            if [ "$_rc" -eq 0 ] || { [ "$_rc" -eq 10 ] && { [ -n "$CF_TOKEN" ] || has_saved_cf_token; }; }; then
+                SSL_DOMAIN="$PANEL_SNI"
+                ok "Panel: node #${NODE_ID} dùng TLS ${PANEL_SNI} → tự cấp Let's Encrypt"
+            else
+                warn "Tên TLS trên panel (${PANEL_SNI}) không trỏ về máy này — có thể là tên CDN. Dùng cert tự ký như cũ; cấp cert thật: đặt HXdomain=<tên origin> (kèm HXcfToken nếu cần) hoặc ${cyan}hyx${plain} → 19"
+            fi
+        else
+            warn "Panel bật TLS cho node #${NODE_ID} nhưng chưa điền server_name — dùng cert tự ký như cũ"
+        fi
+    else
+        warn "Không hỏi được panel tên miền TLS (thiếu python3 hoặc panel không trả lời) — dùng cert tự ký như cũ"
+    fi
+fi
 
 if [ -n "$SSL_DOMAIN" ]; then
     SSL_MODE=1
