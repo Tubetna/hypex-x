@@ -136,16 +136,18 @@ explain_cert_domain() {
 # Đặt PANEL_TLS = tls | notls, PANEL_SNI = server_name (có thể rỗng). Trả 1 nếu không hỏi được.
 PANEL_TLS=""
 PANEL_SNI=""
+# panel_tls_domain [node_id] [node_type] — mặc định lấy NODE_ID / NODE_TYPE
 panel_tls_domain() {
-    local t body out
-    t=$(echo "${NODE_TYPE:-}" | tr 'A-Z' 'a-z')
+    local t body out nid="${1:-${NODE_ID:-}}"
+    PANEL_TLS=""; PANEL_SNI=""
+    t=$(echo "${2:-${NODE_TYPE:-}}" | tr 'A-Z' 'a-z')
     case "$t" in
         v2ray) t=vmess ;; hy2) t=hysteria2 ;; ss) t=shadowsocks ;; hysteria1|hy) t=hysteria ;;
     esac
-    [ -n "${NODE_ID:-}" ] && [ -n "$t" ] || return 1
+    [ -n "$nid" ] && [ -n "$t" ] || return 1
     command -v python3 >/dev/null 2>&1 || return 1
     body=$(curl -fsS -G --max-time 15 "${API_HOST}/api/v1/server/UniProxy/config" \
-        --data-urlencode "node_type=${t}" --data-urlencode "node_id=${NODE_ID}" \
+        --data-urlencode "node_type=${t}" --data-urlencode "node_id=${nid}" \
         --data-urlencode "token=${API_KEY}" 2>/dev/null) || return 1
     out=$(printf '%s' "$body" | python3 -c '
 import json, sys
@@ -169,8 +171,11 @@ else:
     [ -n "$PANEL_TLS" ]
 }
 
+# issue_le_cert <tên miền> <CF token|""> [thư mục đích]
+# Thư mục đích mặc định ${CONF_DIR} (cert.crt + private.key). 16/12/2026: cert riêng
+# từng node để ở /etc/ssl/hyx/<tên> — ngoài /etc/V2bX nên cài lại không mất.
 issue_le_cert() {
-    local domain="$1" cf_token="$2"
+    local domain="$1" cf_token="$2" out="${3:-${CONF_DIR}}"
     [ -z "$domain" ] && { echo -e "${red}Chưa nhập tên miền.${plain}"; return 1; }
 
     ensure_pkg curl || { echo -e "${red}Không cài được curl.${plain}"; return 1; }
@@ -184,7 +189,7 @@ issue_le_cert() {
     fi
     "$acme" --set-default-ca --server letsencrypt &>/dev/null
 
-    mkdir -p "${CONF_DIR}"
+    mkdir -p "${CONF_DIR}" "$out"
     local issued=false
 
     if [ -n "$cf_token" ] || has_saved_cf_token; then
@@ -213,11 +218,12 @@ issue_le_cert() {
             return 1
         fi
         echo -e "  ${dim}Xin cert cho ${domain} qua cổng 80...${plain}"
-        # V2bX giữ cổng 80 thì lưu pre/post-hook cho lần gia hạn tự động (60 ngày sau)
-        local hooks=()
-        [ "$stopped" = true ] && hooks=(--pre-hook "$(svc_cmd stop) 2>/dev/null || true" \
-                                        --post-hook "$(svc_cmd start) 2>/dev/null || true")
-        "$acme" --issue --standalone -d "$domain" --keylength ec-384 ${hooks[@]+"${hooks[@]}"} && issued=true
+        # Luôn lưu pre/post-hook cho lần gia hạn tự động (60 ngày sau). 16/12/2026: trước
+        # chỉ lưu khi V2bX đang giữ cổng 80 lúc cài -> cài MỚI (V2bX chưa chạy) không có
+        # hook -> lần gia hạn đầu hỏng vì node cổng 80 của V2bX chiếm cổng.
+        local hooks=(--pre-hook "$(svc_cmd stop) 2>/dev/null || true"
+                     --post-hook "$(svc_cmd start) 2>/dev/null || true")
+        "$acme" --issue --standalone -d "$domain" --keylength ec-384 "${hooks[@]}" && issued=true
         [ "$stopped" = true ] && eval "$(svc_cmd start)" &>/dev/null
     fi
 
@@ -237,18 +243,32 @@ issue_le_cert() {
     # reloadcmd: mỗi lần acme.sh tự gia hạn thì V2bX nạp lại cert mới
     # Reload phải "|| true": cài mới thì service chưa có, restart lỗi làm acme trả 1.
     "$acme" --install-cert -d "$domain" --ecc \
-        --fullchain-file "${CONF_DIR}/cert.crt" \
-        --key-file "${CONF_DIR}/private.key" \
+        --fullchain-file "${out}/cert.crt" \
+        --key-file "${out}/private.key" \
         --reloadcmd "$(svc_cmd restart) 2>/dev/null || true" &>/dev/null
-    if ! cert_key_match "${CONF_DIR}/cert.crt" "${CONF_DIR}/private.key"; then
-        bad "Cài cert vào ${CONF_DIR} thất bại (cert/key trống hoặc không khớp)"
+    if ! cert_key_match "${out}/cert.crt" "${out}/private.key"; then
+        bad "Cài cert vào ${out} thất bại (cert/key trống hoặc không khớp)"
         return 1
     fi
 
-    chmod 600 "${CONF_DIR}/private.key"
-    CERT_DOMAIN="$domain"
-    ok "Let's Encrypt cho ${domain} · hết hạn $(openssl x509 -in "${CONF_DIR}/cert.crt" -noout -enddate 2>/dev/null | cut -d= -f2) · tự gia hạn"
+    chmod 600 "${out}/private.key"
+    [ "$out" = "${CONF_DIR}" ] && CERT_DOMAIN="$domain"
+    ok "Let's Encrypt cho ${domain} · hết hạn $(openssl x509 -in "${out}/cert.crt" -noout -enddate 2>/dev/null | cut -d= -f2) · tự gia hạn"
     return 0
+}
+
+# Cert tự ký CN = tên miền, cho node TLS mà tên không trỏ thẳng về máy (tên sau
+# Cloudflare proxy chế độ Full). Còn hơn để node TLS không có cert (443 im lặng).
+make_selfsigned_cert() {
+    local domain="$1" out="$2"
+    mkdir -p "$out"
+    openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+        -keyout "${out}/private.key" -out "${out}/cert.crt" \
+        -subj "/CN=${domain}" -addext "subjectAltName=DNS:${domain}" 2>/dev/null \
+    || openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+        -keyout "${out}/private.key" -out "${out}/cert.crt" -subj "/CN=${domain}" 2>/dev/null \
+    || return 1
+    chmod 600 "${out}/private.key"
 }
 
 # Kiểm tra quyền root
@@ -560,6 +580,25 @@ fi
 
 declare -a NODE_CONFIGS
 
+# 16/12/2026: thegioi4g cài với AUTO_SSL=n + gõ tay node 10, 11 -> không cert cho
+# node nào -> node 11 (TLS, server_name trỏ thẳng máy) chết 443. Bước cert ở trên chạy
+# TRƯỚC khi biết node, nên giờ chưa định cert thì hỏi panel TỪNG node: TLS + tên trỏ
+# về máy -> Let's Encrypt riêng; tên CDN -> tự ký CN=tên; Reality/không TLS -> bỏ.
+# Tắt hẳn: HXautoCert=0.
+NODE_SSL_BASE="/etc/ssl/hyx"
+AUTO_NODE_CERT=false
+if [ "$HAS_SSL" != true ] && [ "$USE_LE" != true ] && [ "${HXautoCert:-1}" != 0 ]; then
+    AUTO_NODE_CERT=true
+    ensure_pkg curl &>/dev/null
+fi
+declare -a NODE_LE_DOMAINS=() NODE_SELF_DOMAINS=()
+NODE_SELF_IP=false
+add_uniq() { # add_uniq <tên mảng> <giá trị>
+    local -n _a="$1"; local x
+    for x in "${_a[@]}"; do [ "$x" = "$2" ] && return 0; done
+    _a+=("$2")
+}
+
 for (( i=1; i<=NUM_NODES; i++ )); do
     [ "$NUM_NODES" -gt 1 ] && echo -e "  ${dim}— Node thứ $i —${plain}"
 
@@ -619,12 +658,45 @@ for (( i=1; i<=NUM_NODES; i++ )); do
 
     ok "Node #${CURRENT_NODE_ID} · ${NODE_TYPE} · nhân ${CORE}"
 
+    NODE_CERT_DIR=""
+    if [ "$AUTO_NODE_CERT" = true ]; then
+        if panel_tls_domain "$CURRENT_NODE_ID" "$NODE_TYPE"; then
+            if [ "$PANEL_TLS" = notls ]; then
+                ok "  Panel: node #${CURRENT_NODE_ID} không TLS / Reality — không cần cert"
+            elif [ -n "$PANEL_SNI" ]; then
+                NODE_CERT_DIR="${NODE_SSL_BASE}/${PANEL_SNI}"
+                check_cert_domain "$PANEL_SNI"; _rc=$?
+                if [ "$_rc" -eq 0 ] || { [ "$_rc" -eq 10 ] && { [ -n "$CF_TOKEN" ] || has_saved_cf_token; }; }; then
+                    add_uniq NODE_LE_DOMAINS "$PANEL_SNI"
+                    ok "  Panel: node #${CURRENT_NODE_ID} TLS ${PANEL_SNI} → tự cấp Let's Encrypt"
+                else
+                    add_uniq NODE_SELF_DOMAINS "$PANEL_SNI"
+                    explain_cert_domain "$_rc" "$PANEL_SNI"
+                    warn "  Node #${CURRENT_NODE_ID}: ${PANEL_SNI} không trỏ thẳng về máy → cert tự ký CN=${PANEL_SNI} (chỉ chạy sau Cloudflare Full). Cert thật: ${cyan}hyx${plain} → 19"
+                fi
+            else
+                NODE_SELF_IP=true
+                NODE_CERT_DIR="${CONF_DIR}"
+                warn "  Node #${CURRENT_NODE_ID} bật TLS nhưng panel chưa điền server_name → cert tự ký theo IP"
+            fi
+        else
+            warn "  Không hỏi được panel node #${CURRENT_NODE_ID} (thiếu python3 / panel không trả lời) — không gắn cert; node TLS sẽ không chạy, sửa bằng ${cyan}hyx${plain} → 19"
+        fi
+    fi
+
     if [ "$HAS_SSL" = true ] || [ "$USE_LE" = true ]; then
         CERT_JSON=",
         \"CertConfig\": {
           \"CertMode\": \"file\",
           \"CertFile\": \"${CONF_DIR}/cert.crt\",
           \"KeyFile\": \"${CONF_DIR}/private.key\"
+        }"
+    elif [ -n "$NODE_CERT_DIR" ]; then
+        CERT_JSON=",
+        \"CertConfig\": {
+          \"CertMode\": \"file\",
+          \"CertFile\": \"${NODE_CERT_DIR}/cert.crt\",
+          \"KeyFile\": \"${NODE_CERT_DIR}/private.key\"
         }"
     else
         CERT_JSON=""
@@ -714,6 +786,33 @@ if [ "$HAS_SSL" = true ]; then
     chmod 600 "${CONF_DIR}/private.key"
     ok "Cert tự ký cho IP ${SERVER_IP}"
     warn "xray 26.x+ và CloudFront từ chối cert tự ký — node 443 nên cấp cert thật: ${cyan}hyx${plain} → 19"
+fi
+
+# Cert riêng từng node (hỏi panel ở bước Cấu hình Node)
+if [ ${#NODE_LE_DOMAINS[@]} -gt 0 ] || [ ${#NODE_SELF_DOMAINS[@]} -gt 0 ] || [ "$NODE_SELF_IP" = true ]; then
+    ensure_pkg openssl || die "Không cài được openssl."
+    NODE_CERT_SUMMARY=""
+    for _d in "${NODE_LE_DOMAINS[@]}"; do
+        if issue_le_cert "$_d" "$CF_TOKEN" "${NODE_SSL_BASE}/${_d}"; then
+            NODE_CERT_SUMMARY+="${_d} (Let's Encrypt) "
+        else
+            # Cài không hỏi: không dừng cả bộ cài vì 1 node; tự ký để cổng còn trả TLS
+            warn "Không cấp được Let's Encrypt cho ${_d} → tạm cert tự ký. Sửa DNS rồi ${cyan}hyx${plain} → 19"
+            make_selfsigned_cert "$_d" "${NODE_SSL_BASE}/${_d}" || die "Tạo cert tự ký cho ${_d} thất bại."
+            NODE_CERT_SUMMARY+="${_d} (TỰ KÝ — LE hỏng) "
+        fi
+    done
+    for _d in "${NODE_SELF_DOMAINS[@]}"; do
+        make_selfsigned_cert "$_d" "${NODE_SSL_BASE}/${_d}" || die "Tạo cert tự ký cho ${_d} thất bại."
+        ok "Cert tự ký cho ${_d}"
+        NODE_CERT_SUMMARY+="${_d} (tự ký) "
+    done
+    if [ "$NODE_SELF_IP" = true ]; then
+        _ip=$(curl -fsS -4 --max-time 8 https://api.ipify.org 2>/dev/null | tr -d '[:space:]')
+        make_selfsigned_cert "${_ip:-127.0.0.1}" "${CONF_DIR}" || die "Tạo cert tự ký theo IP thất bại."
+        ok "Cert tự ký cho IP ${_ip:-127.0.0.1}"
+        NODE_CERT_SUMMARY+="IP ${_ip} (tự ký) "
+    fi
 fi
 
 # ==========================================
@@ -1378,6 +1477,8 @@ if [ "$USE_LE" = true ] && [ -s "${CONF_DIR}/cert.crt" ]; then
     echo -e "  Chứng chỉ      ${CERT_DOMAIN:-$SSL_DOMAIN} · hết hạn ${_exp:-?} ${dim}(tự gia hạn)${plain}"
 elif [ "$HAS_SSL" = true ]; then
     echo -e "  Chứng chỉ      ${yellow}tự ký theo IP${plain}"
+elif [ -n "${NODE_CERT_SUMMARY:-}" ]; then
+    echo -e "  Chứng chỉ      ${NODE_CERT_SUMMARY}${dim}(riêng từng node, ${NODE_SSL_BASE})${plain}"
 else
     echo -e "  Chứng chỉ      không"
 fi

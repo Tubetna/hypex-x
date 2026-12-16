@@ -488,3 +488,17 @@ node 30 trên panel thay vì node 33.
   hành ≥ 24 giờ** (`HYX_AUTO_MIN_AGE`), không có bản mới thì không khởi động lại gì; lỗi thì tự lùi như menu 2.
   Lệnh `hyx` (script) được kéo từ `main` mỗi lần chạy — đẩy `main` là ≤ 1 ngày mọi máy có menu mới.
   Kết quả: `journalctl -u hyx-autoupdate.service`.
+
+## 16/12/2026 — bộ cài tự gắn cert cho TỪNG node TLS (hết cảnh node 443 không cert)
+
+- Ca thật: thegioi4g cài `AUTO_SSL=n` + gõ tay node 10 (ws :80) và 11 (ws TLS :443, `server_name` trỏ thẳng máy, `allow_insecure=0`) → bước cert chạy TRƯỚC khi biết node, `AUTO_SSL=n` = không cert → node 11 nghe 443 mà "no peer certificate". Bản `be35ee8` chỉ tự xin cert khi cài đúng 1 node bằng `NODE_ID` và KHÔNG đặt `AUTO_SSL`.
+- Giờ: chưa định cert (AUTO_SSL=n, chọn 3, hoặc không hỏi được) thì mỗi node hỏi panel `UniProxy/config`:
+  - không TLS / Reality → bỏ;
+  - TLS + tên trỏ thẳng máy (hoặc proxy CF có token) → Let's Encrypt riêng, cert ở **`/etc/ssl/hyx/<tên>/{cert.crt,private.key}`** (ngoài /etc/V2bX, cài lại không mất); nhiều node cùng tên chỉ xin 1 lần; LE hỏng → tự ký CN=tên + cảnh báo (không dừng cài);
+  - TLS + tên CDN / trỏ IP khác → tự ký CN=tên (chạy sau Cloudflare Full);
+  - TLS chưa điền `server_name` → tự ký theo IP vào /etc/V2bX;
+  - panel không trả lời → không gắn, cảnh báo dùng `hyx` → 19.
+  - Tắt hẳn: `HXautoCert=0`.
+- `issue_le_cert` nhận thêm thư mục đích; **luôn** lưu pre/post-hook dừng/bật V2bX khi xin qua cổng 80 (trước chỉ lưu nếu V2bX đang chạy lúc cài → cài mới thì lần gia hạn đầu hỏng vì V2bX giữ cổng 80).
+- acme.sh bản mới từ chối `--keylength ec-256` ("no longer recommended") — bộ cài đã dùng ec-384, script tay cũng phải đổi.
+- Đã thử: 6 ca dữ liệu giả (thegioi4g 10+11, CDN/trống/Reality/panel lỗi, 2 node cùng tên, LE hỏng, USE_LE, HXautoCert=0) + hàm tự ký trên Debian thật (OpenSSL 3.0, có SAN, cert/key khớp). Chưa chạy cả bộ cài trên máy thật.
