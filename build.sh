@@ -17,7 +17,7 @@ plain='\033[0m'
 # ==========================================
 APP_NAME="V2bX"
 MODULE="github.com/InazumaV/V2bX"
-BUILD_TAGS="sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor"
+BUILD_TAGS="sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor http2legacy"
 OUTPUT_DIR="./dist"
 VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo "dev")}"
 

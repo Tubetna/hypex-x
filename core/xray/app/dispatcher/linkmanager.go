@@ -38,8 +38,16 @@ func (m *LinkManager) RemoveWriter(writer *ManagedWriter) {
 	delete(m.links, writer)
 }
 
+// CloseAll đóng mọi kết nối của khách (panel gỡ khách / hết hạn). Phải lấy danh
+// sách ra trong lúc giữ khoá: duyệt thẳng m.links khi khách đang mở kết nối mới
+// làm sập cả V2bX ("concurrent map iteration and map write"). Không giữ khoá
+// lúc đóng vì ManagedWriter.Close gọi lại RemoveWriter.
 func (m *LinkManager) CloseAll() {
-	for w, r := range m.links {
+	m.mu.Lock()
+	links := m.links
+	m.links = make(map[*ManagedWriter]buf.Reader)
+	m.mu.Unlock()
+	for w, r := range links {
 		common.Close(w)
 		common.Interrupt(r)
 	}

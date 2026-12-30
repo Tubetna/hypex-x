@@ -31,7 +31,10 @@ type Limiter struct {
 	UUIDtoUID     map[string]int // Key: UUID, value: Uid
 	UserLimitInfo *sync.Map      // Key: TagUUID value: UserLimitInfo
 	SpeedLimiter  *sync.Map      // key: TagUUID, value: *ratelimit.Bucket
-	AliveList     map[int]int    // Key: Uid, value: alive_ip
+	// aliveMu giữ AliveList, AliveNets, AliveFamily: kết nối mới đọc liên tục, còn
+	// panel gỡ khách thì xoá. Không khoá là Go dừng cả V2bX ("concurrent map read and map write").
+	aliveMu   sync.RWMutex
+	AliveList map[int]int // Key: Uid, value: alive_ip
 	// AliveNets: DẢI mạng panel đang ghi nhận cho mỗi user (mọi node gộp lại),
 	// đã gom theo /21 (IPv4) · /64 + đuôi 64 bit (IPv6). IP mới thuộc một dải đã biết là máy
 	// cũ vừa bị CGNAT đổi IP, không phải thiết bị mới → không chặn.
@@ -114,9 +117,11 @@ func (l *Limiter) SetAlive(alive *panel.AliveMap) {
 	if alive.Alive == nil {
 		alive.Alive = make(map[int]int)
 	}
+	l.aliveMu.Lock()
 	l.AliveList = alive.Alive
 	l.AliveNets = nets
 	l.AliveFamily = fam
+	l.aliveMu.Unlock()
 }
 
 // familyOf: 0 = IPv4, 1 = IPv6.
@@ -138,6 +143,8 @@ func (l *Limiter) overDeviceLimit(uid, deviceLimit int, ip string) bool {
 	if deviceLimit <= 0 {
 		return false
 	}
+	l.aliveMu.RLock()
+	defer l.aliveMu.RUnlock()
 	if l.AliveList[uid] < deviceLimit {
 		return false
 	}
@@ -225,9 +232,11 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 		l.UserOnlineIP.Delete(format.UserTag(tag, deleted[i].Uuid))
 		l.SpeedLimiter.Delete(format.UserTag(tag, deleted[i].Uuid))
 		delete(l.UUIDtoUID, deleted[i].Uuid)
+		l.aliveMu.Lock()
 		delete(l.AliveList, deleted[i].Id)
 		delete(l.AliveNets, deleted[i].Id)
 		delete(l.AliveFamily, deleted[i].Id)
+		l.aliveMu.Unlock()
 	}
 	for i := range added {
 		userLimit := &UserLimitInfo{

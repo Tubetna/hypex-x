@@ -502,3 +502,13 @@ node 30 trên panel thay vì node 33.
 - `issue_le_cert` nhận thêm thư mục đích; **luôn** lưu pre/post-hook dừng/bật V2bX khi xin qua cổng 80 (trước chỉ lưu nếu V2bX đang chạy lúc cài → cài mới thì lần gia hạn đầu hỏng vì V2bX giữ cổng 80).
 - acme.sh bản mới từ chối `--keylength ec-256` ("no longer recommended") — bộ cài đã dùng ec-384, script tay cũng phải đổi.
 - Đã thử: 6 ca dữ liệu giả (thegioi4g 10+11, CDN/trống/Reality/panel lỗi, 2 node cùng tên, LE hỏng, USE_LE, HXautoCert=0) + hàm tự ký trên Debian thật (OpenSSL 3.0, có SAN, cert/key khớp). Chưa chạy cả bộ cài trên máy thật.
+
+## 30/12/2026 — vá 1 lỗi kẹt luồng, 3 lỗi tự sập (nhánh `va-ket-luong-xhttp`, chưa phát hành)
+
+- **Lõi Xray giờ là bản chép trong repo**: `third_party/xray-core` (`replace` trong `go.mod`), khác bản gốc 3 chỗ, xem `HYPEX.md` ở đó. Nâng lõi thì xoá thư mục và trả `replace` về.
+- **Kẹt luồng xhttp** (`upload_queue.go`): khách gửi POST mà không mở được GET thì phiên kẹt mãi, giữ RAM. Lấy bản Xray mới (PR #6372).
+- **Sập khi panel gỡ khách**, 2 chỗ: `LinkManager.CloseAll` (duyệt map không khoá) và `Limiter` (`AliveList`/`AliveNets`/`AliveFamily` vừa đọc vừa xoá, khoá bằng `aliveMu`).
+- **Sập khi có khách xhttp HTTP/3** (`alpn` chỉ có `h3`) nếu build bằng Go 1.27: quic-go v0.56 chờ báo lỗi cũ của Go. Hysteria2 không dính.
+- **Tải lên hỏng dữ liệu ở phía máy khách xhttp** (PR #6665): node chỉ dính khi có outbound xhttp. App ngoài dùng lõi Xray trước 26/08/2026 cũng dính, app Hypex (lõi 26.9.9) thì không.
+- **Build**: từ `53fbcad` (nâng `x/net` lên 0.58) thì Go 1.27 báo `connPool not defined`, phải có thêm tag `http2legacy` (đã thêm vào CI, `build.sh`, `build.ps1`, `Dockerfile`).
+- Bài thử: `core/xray/app/dispatcher/linkmanager_test.go`, `limiter/race_test.go`, `third_party/xray-core/transport/internet/splithttp/upload_queue_test.go` (chạy từ trong `third_party/xray-core`). Cả ba đều hỏng trên v1.0.12.
