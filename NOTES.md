@@ -503,7 +503,7 @@ node 30 trên panel thay vì node 33.
 - acme.sh bản mới từ chối `--keylength ec-256` ("no longer recommended") — bộ cài đã dùng ec-384, script tay cũng phải đổi.
 - Đã thử: 6 ca dữ liệu giả (thegioi4g 10+11, CDN/trống/Reality/panel lỗi, 2 node cùng tên, LE hỏng, USE_LE, HXautoCert=0) + hàm tự ký trên Debian thật (OpenSSL 3.0, có SAN, cert/key khớp). Chưa chạy cả bộ cài trên máy thật.
 
-## 30/12/2026 — vá 1 lỗi kẹt luồng, 3 lỗi tự sập (nhánh `va-ket-luong-xhttp`, chưa phát hành)
+## 30/12/2026 — vá 1 lỗi kẹt luồng, 3 lỗi tự sập (chưa phát hành)
 
 - **Lõi Xray giờ là bản chép trong repo**: `third_party/xray-core` (`replace` trong `go.mod`), khác bản gốc 3 chỗ, xem `HYPEX.md` ở đó. Nâng lõi thì xoá thư mục và trả `replace` về.
 - **Kẹt luồng xhttp** (`upload_queue.go`): khách gửi POST mà không mở được GET thì phiên kẹt mãi, giữ RAM. Lấy bản Xray mới (PR #6372).
